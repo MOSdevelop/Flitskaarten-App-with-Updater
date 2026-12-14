@@ -162,6 +162,8 @@ export function encodeSnowConfig(config: SnowConfig): string {
     pd: config.penguinDuo ? 1 : 0,
     sm: config.showSnowman ? 1 : 0,
     th: config.theme,
+    gr: config.githubRepo,
+    au: config.autoUpdate ? 1 : 0,
   };
   const json = JSON.stringify(compact);
   const bytes = new TextEncoder().encode(json);
@@ -216,6 +218,11 @@ export function decodeSnowConfig(token: string, fallback: SnowConfig): SnowConfi
       showSnowman: parsed.sm === undefined ? fallback.showSnowman : Boolean(parsed.sm),
       theme: parsed.th === 'autumn' ? 'autumn' : parsed.th === 'winter' ? 'winter' : fallback.theme,
       paused: false,
+      githubRepo:
+        typeof parsed.gr === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(parsed.gr.trim())
+          ? parsed.gr.trim()
+          : fallback.githubRepo,
+      autoUpdate: parsed.au === undefined ? fallback.autoUpdate : Boolean(parsed.au),
     };
   } catch {
     return fallback;

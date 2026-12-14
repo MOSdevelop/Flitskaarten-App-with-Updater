@@ -26,6 +26,8 @@ export interface SnowConfig {
   penguinDuo: boolean;
   showSnowman: boolean;
   paused: boolean;
+  githubRepo: string;
+  autoUpdate: boolean;
 }
 
 export interface DesktopWindowState {

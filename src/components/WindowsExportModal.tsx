@@ -30,6 +30,7 @@ interface WindowsExportModalProps {
   isOpen: boolean;
   onClose: () => void;
   config: SnowConfig;
+  onUpdateConfig: React.Dispatch<React.SetStateAction<SnowConfig>>;
 }
 
 const WIN_FORMAT_TABS: { id: ExportFormat; label: string; filename: string; summary: string }[] = [
@@ -55,7 +56,12 @@ const WIN_FORMAT_TABS: { id: ExportFormat; label: string; filename: string; summ
   },
 ];
 
-export function WindowsExportModal({ isOpen, onClose, config }: WindowsExportModalProps) {
+export function WindowsExportModal({
+  isOpen,
+  onClose,
+  config,
+  onUpdateConfig,
+}: WindowsExportModalProps) {
   const [winFormat, setWinFormat] = useState<ExportFormat>('bat');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [copiedSource, setCopiedSource] = useState(false);
@@ -259,6 +265,44 @@ export function WindowsExportModal({ isOpen, onClose, config }: WindowsExportMod
               3. FrostScreen opens immediately with snow &amp; live Settings — no installer needed!
               Click the icon in your Windows System Tray (bottom-right) anytime.
             </p>
+          </div>
+
+          {/* GitHub Auto-Update Config for the Windows App */}
+          <div className="rounded-lg border border-white/[0.08] bg-[#0D1016] px-4 py-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-white">
+                  GitHub Auto-Updates (Windows App)
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  When you publish a new Release or Tag on GitHub, FrostScreen updates itself on Windows.
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={config.autoUpdate}
+                  onChange={(e) =>
+                    onUpdateConfig((prev) => ({ ...prev, autoUpdate: e.target.checked }))
+                  }
+                  className="h-4 w-4 rounded border-white/20 bg-[#0B0D12] accent-sky-400"
+                />
+                <span>Auto-update</span>
+              </label>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-mono text-zinc-400 shrink-0">github.com/</span>
+              <input
+                type="text"
+                value={config.githubRepo}
+                onChange={(e) =>
+                  onUpdateConfig((prev) => ({ ...prev, githubRepo: e.target.value }))
+                }
+                placeholder="owner/repo (e.g. MOSdevelop/FrostScreen)"
+                aria-label="GitHub repository for Windows auto-updates"
+                className="flex-1 rounded-md border border-white/[0.1] bg-[#0B0D12] px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-400/60"
+              />
+            </div>
           </div>
 
           {/* App Icon Download Card */}

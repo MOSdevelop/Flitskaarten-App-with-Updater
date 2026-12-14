@@ -30,10 +30,20 @@ function buildCSharpSource(config: SnowConfig, includeMainEntryPoint: boolean): 
   const speedVal = config.fallSpeed.toFixed(2);
   const turbVal = (config.turbulence / 100).toFixed(2);
   const sizeVal = config.flakeSize.toFixed(1);
+  const appVersion = '2.0.0';
+  const repoEscaped = (config.githubRepo || 'MOSdevelop/FrostScreen')
+    .trim()
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"');
+  const autoUpdBool = config.autoUpdate ? 'true' : 'false';
 
   return `using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -152,6 +162,9 @@ namespace FrostScreenApp
         public bool PenguinDuo = ${config.penguinDuo ? 'true' : 'false'};
         public bool ShowSnowman = ${config.showSnowman ? 'true' : 'false'};
         public int PenguinTimerMinutes = ${config.penguinTimerMinutes};
+        public const string CompiledVersion = "${appVersion}";
+        public string GitHubRepo = "${repoEscaped}";
+        public bool AutoUpdateEnabled = ${autoUpdBool};
         public IntPtr OverlayHwnd = IntPtr.Zero;
         public IntPtr SettingsHwnd = IntPtr.Zero;
         private double _penguinTimerSeconds = ${config.penguinTimerMinutes * 60};
@@ -1533,10 +1546,928 @@ namespace FrostScreenApp
         }
     }
 
+    public class GitHubReleaseInfo
+    {
+        public string Version;
+        public string TagName;
+        public string Name;
+        public string Notes;
+        public string HtmlUrl;
+        public string ZipballUrl;
+        public string AssetExeUrl;
+        public string AssetBatUrl;
+        public string AssetZipUrl;
+    }
+
+    public static class MiniJson
+    {
+        public static object Parse(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            int idx = 0;
+            return ParseValue(json, ref idx);
+        }
+
+        private static void SkipWs(string s, ref int i)
+        {
+            while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
+        }
+
+        private static object ParseValue(string s, ref int i)
+        {
+            SkipWs(s, ref i);
+            if (i >= s.Length) return null;
+            char c = s[i];
+            if (c == '{') return ParseObject(s, ref i);
+            if (c == '[') return ParseArray(s, ref i);
+            if (c == '"') return ParseString(s, ref i);
+            if (c == 't' && i + 4 <= s.Length && s.Substring(i, 4) == "true") { i += 4; return true; }
+            if (c == 'f' && i + 5 <= s.Length && s.Substring(i, 5) == "false") { i += 5; return false; }
+            if (c == 'n' && i + 4 <= s.Length && s.Substring(i, 4) == "null") { i += 4; return null; }
+            return ParseNumber(s, ref i);
+        }
+
+        private static Dictionary<string, object> ParseObject(string s, ref int i)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            i++; // '{'
+            while (true)
+            {
+                SkipWs(s, ref i);
+                if (i >= s.Length) break;
+                if (s[i] == '}') { i++; break; }
+                if (s[i] == ',') { i++; continue; }
+                string key = ParseString(s, ref i);
+                SkipWs(s, ref i);
+                if (i < s.Length && s[i] == ':') i++;
+                object val = ParseValue(s, ref i);
+                if (key != null) dict[key] = val;
+            }
+            return dict;
+        }
+
+        private static List<object> ParseArray(string s, ref int i)
+        {
+            var list = new List<object>();
+            i++; // '['
+            while (true)
+            {
+                SkipWs(s, ref i);
+                if (i >= s.Length) break;
+                if (s[i] == ']') { i++; break; }
+                if (s[i] == ',') { i++; continue; }
+                list.Add(ParseValue(s, ref i));
+            }
+            return list;
+        }
+
+        private static string ParseString(string s, ref int i)
+        {
+            if (i >= s.Length || s[i] != '"') return "";
+            i++;
+            var sb = new StringBuilder();
+            while (i < s.Length)
+            {
+                char c = s[i++];
+                if (c == '"') break;
+                if (c == '\\\\' && i < s.Length)
+                {
+                    char e = s[i++];
+                    if (e == '"' || e == '\\\\' || e == '/') sb.Append(e);
+                    else if (e == 'b') sb.Append('\\b');
+                    else if (e == 'f') sb.Append('\\f');
+                    else if (e == 'n') sb.Append('\\n');
+                    else if (e == 'r') sb.Append('\\r');
+                    else if (e == 't') sb.Append('\\t');
+                    else if (e == 'u' && i + 4 <= s.Length)
+                    {
+                        int code;
+                        if (int.TryParse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                        {
+                            sb.Append((char)code);
+                        }
+                        i += 4;
+                    }
+                    else sb.Append(e);
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static object ParseNumber(string s, ref int i)
+        {
+            int start = i;
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') i++;
+                else break;
+            }
+            string num = s.Substring(start, i - start);
+            double d;
+            if (double.TryParse(num, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) return d;
+            return 0.0;
+        }
+
+        public static string Str(Dictionary<string, object> d, string k)
+        {
+            object v;
+            return (d != null && d.TryGetValue(k, out v) && v != null) ? v.ToString() : "";
+        }
+
+        public static bool Bool(Dictionary<string, object> d, string k)
+        {
+            object v;
+            return (d != null && d.TryGetValue(k, out v) && v is bool) ? (bool)v : false;
+        }
+    }
+
+    public class SimpleZipEntry
+    {
+        public string Name;
+        public ushort Method;
+        public uint CompressedSize;
+        public uint LocalHeaderOffset;
+    }
+
+    public static class SimpleZipReader
+    {
+        public static List<SimpleZipEntry> ReadDirectory(string zipPath)
+        {
+            var list = new List<SimpleZipEntry>();
+            using (var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var br = new BinaryReader(fs))
+            {
+                long len = fs.Length;
+                if (len < 22) return list;
+                long scanStart = Math.Max(0, len - 65560);
+                fs.Position = scanStart;
+                byte[] tail = br.ReadBytes((int)(len - scanStart));
+                int eocdPos = -1;
+                for (int p = tail.Length - 22; p >= 0; p--)
+                {
+                    if (tail[p] == 0x50 && tail[p + 1] == 0x4B && tail[p + 2] == 0x05 && tail[p + 3] == 0x06)
+                    {
+                        eocdPos = p;
+                        break;
+                    }
+                }
+                if (eocdPos < 0) return list;
+                ushort count = BitConverter.ToUInt16(tail, eocdPos + 10);
+                uint cdOffset = BitConverter.ToUInt32(tail, eocdPos + 16);
+                if (cdOffset >= len) return list;
+
+                fs.Position = cdOffset;
+                for (int idx = 0; idx < count && fs.Position + 46 <= len; idx++)
+                {
+                    uint sig = br.ReadUInt32();
+                    if (sig != 0x02014B50) break;
+                    br.ReadBytes(6);
+                    ushort method = br.ReadUInt16();
+                    br.ReadBytes(8);
+                    uint compSize = br.ReadUInt32();
+                    br.ReadUInt32(); // uncompSize
+                    ushort nameLen = br.ReadUInt16();
+                    ushort extraLen = br.ReadUInt16();
+                    ushort commentLen = br.ReadUInt16();
+                    br.ReadBytes(8);
+                    uint localOffset = br.ReadUInt32();
+                    byte[] nameBytes = br.ReadBytes(nameLen);
+                    if (extraLen > 0) br.ReadBytes(extraLen);
+                    if (commentLen > 0) br.ReadBytes(commentLen);
+                    list.Add(new SimpleZipEntry
+                    {
+                        Name = Encoding.UTF8.GetString(nameBytes),
+                        Method = method,
+                        CompressedSize = compSize,
+                        LocalHeaderOffset = localOffset
+                    });
+                }
+            }
+            return list;
+        }
+
+        public static byte[] ExtractEntryBytes(string zipPath, SimpleZipEntry entry)
+        {
+            using (var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var br = new BinaryReader(fs))
+            {
+                fs.Position = entry.LocalHeaderOffset;
+                uint sig = br.ReadUInt32();
+                if (sig != 0x04034B50) return null;
+                br.ReadBytes(22);
+                ushort nameLen = br.ReadUInt16();
+                ushort extraLen = br.ReadUInt16();
+                fs.Position = entry.LocalHeaderOffset + 30 + nameLen + extraLen;
+                byte[] compBytes = br.ReadBytes((int)entry.CompressedSize);
+                if (entry.Method == 0) return compBytes;
+                if (entry.Method == 8)
+                {
+                    using (var msIn = new MemoryStream(compBytes))
+                    using (var ds = new DeflateStream(msIn, CompressionMode.Decompress))
+                    using (var msOut = new MemoryStream())
+                    {
+                        byte[] buf = new byte[8192];
+                        int r;
+                        while ((r = ds.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            msOut.Write(buf, 0, r);
+                        }
+                        return msOut.ToArray();
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    public static class GitHubUpdater
+    {
+        private const string RegKeyPath = @"Software\\FrostScreen";
+
+        static GitHubUpdater()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls | (SecurityProtocolType)768;
+            }
+            catch { }
+        }
+
+        public static string LoadRepo(string compiledDefault)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RegKeyPath, false))
+                {
+                    if (key != null)
+                    {
+                        string val = key.GetValue("GitHubRepoOverride") as string;
+                        if (!string.IsNullOrEmpty(val) && val.Contains("/")) return val.Trim();
+                    }
+                }
+            }
+            catch { }
+            return string.IsNullOrEmpty(compiledDefault) ? "MOSdevelop/FrostScreen" : compiledDefault.Trim();
+        }
+
+        public static void SaveRepoOverride(string repo)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(RegKeyPath))
+                {
+                    if (key != null) key.SetValue("GitHubRepoOverride", repo ?? "");
+                }
+            }
+            catch { }
+        }
+
+        public static bool LoadAutoUpdate(bool compiledDefault)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RegKeyPath, false))
+                {
+                    if (key != null)
+                    {
+                        object v = key.GetValue("AutoUpdate");
+                        if (v is int) return ((int)v) != 0;
+                    }
+                }
+            }
+            catch { }
+            return compiledDefault;
+        }
+
+        public static void SaveAutoUpdate(bool enabled)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(RegKeyPath))
+                {
+                    if (key != null) key.SetValue("AutoUpdate", enabled ? 1 : 0, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+        }
+
+        public static string GetEffectiveVersion(string compiledVersion)
+        {
+            string best = string.IsNullOrEmpty(compiledVersion) ? "2.0.0" : compiledVersion;
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RegKeyPath, false))
+                {
+                    if (key != null)
+                    {
+                        string regVer = key.GetValue("InstalledVersion") as string;
+                        if (!string.IsNullOrEmpty(regVer) && CompareSemver(regVer, best) > 0)
+                        {
+                            best = regVer;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return best;
+        }
+
+        public static void SaveInstalledVersion(string version)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(RegKeyPath))
+                {
+                    if (key != null && !string.IsNullOrEmpty(version))
+                    {
+                        key.SetValue("InstalledVersion", version.Trim().TrimStart('v', 'V'));
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static int CompareSemver(string latest, string current)
+        {
+            int[] a = ParseSemver(latest);
+            int[] b = ParseSemver(current);
+            for (int i = 0; i < 3; i++)
+            {
+                if (a[i] != b[i]) return a[i] > b[i] ? 1 : -1;
+            }
+            return 0;
+        }
+
+        private static int[] ParseSemver(string v)
+        {
+            int[] parts = new int[3];
+            if (string.IsNullOrEmpty(v)) return parts;
+            string clean = v.Trim().TrimStart('v', 'V');
+            int dash = clean.IndexOf('-');
+            if (dash >= 0) clean = clean.Substring(0, dash);
+            string[] segs = clean.Split('.');
+            for (int i = 0; i < Math.Min(3, segs.Length); i++)
+            {
+                int n;
+                if (int.TryParse(segs[i], out n)) parts[i] = n;
+            }
+            return parts;
+        }
+
+        private static string HttpGetString(string url)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = "FrostScreen-Updater/2.0";
+            req.Accept = "application/vnd.github+json";
+            req.Timeout = 15000;
+            req.ReadWriteTimeout = 15000;
+            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var stream = resp.GetResponseStream())
+            using (var reader = new StreamReader(stream, Encoding.UTF8))
+            {
+                return reader.ReadToEnd();
+            }
+        }
+
+        private static void HttpDownloadFile(string url, string destPath)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = "FrostScreen-Updater/2.0";
+            req.Timeout = 45000;
+            req.ReadWriteTimeout = 45000;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var stream = resp.GetResponseStream())
+            using (var fs = new FileStream(destPath, FileMode.Create, FileAccess.Write))
+            {
+                byte[] buf = new byte[16384];
+                int read;
+                while ((read = stream.Read(buf, 0, buf.Length)) > 0)
+                {
+                    fs.Write(buf, 0, read);
+                }
+            }
+        }
+
+        public static GitHubReleaseInfo CheckLatestRelease(string repo, out int httpStatus)
+        {
+            httpStatus = 0;
+            if (string.IsNullOrEmpty(repo) || !repo.Contains("/")) return null;
+            try
+            {
+                string rawJson = HttpGetString("https://api.github.com/repos/" + repo + "/releases?per_page=5");
+                var releases = MiniJson.Parse(rawJson) as List<object>;
+                Dictionary<string, object> chosen = null;
+                if (releases != null)
+                {
+                    for (int i = 0; i < releases.Count; i++)
+                    {
+                        var r = releases[i] as Dictionary<string, object>;
+                        if (r == null) continue;
+                        if (!MiniJson.Bool(r, "draft") && !MiniJson.Bool(r, "prerelease"))
+                        {
+                            chosen = r;
+                            break;
+                        }
+                    }
+                }
+
+                if (chosen != null)
+                {
+                    string tag = MiniJson.Str(chosen, "tag_name");
+                    var info = new GitHubReleaseInfo
+                    {
+                        TagName = tag,
+                        Version = tag.Trim().TrimStart('v', 'V'),
+                        Name = MiniJson.Str(chosen, "name"),
+                        Notes = MiniJson.Str(chosen, "body"),
+                        HtmlUrl = MiniJson.Str(chosen, "html_url"),
+                        ZipballUrl = MiniJson.Str(chosen, "zipball_url")
+                    };
+                    if (string.IsNullOrEmpty(info.Name)) info.Name = tag;
+                    if (string.IsNullOrEmpty(info.Notes)) info.Notes = "New version available on GitHub.";
+
+                    object assetsObj;
+                    if (chosen.TryGetValue("assets", out assetsObj) && assetsObj is List<object>)
+                    {
+                        var assets = (List<object>)assetsObj;
+                        for (int i = 0; i < assets.Count; i++)
+                        {
+                            var a = assets[i] as Dictionary<string, object>;
+                            if (a == null) continue;
+                            string aName = MiniJson.Str(a, "name").ToLowerInvariant();
+                            string dlUrl = MiniJson.Str(a, "browser_download_url");
+                            if (string.IsNullOrEmpty(dlUrl)) continue;
+                            if (aName.EndsWith(".exe") && !aName.Contains("uninst") && !aName.Contains("setup") && string.IsNullOrEmpty(info.AssetExeUrl))
+                                info.AssetExeUrl = dlUrl;
+                            else if (aName.EndsWith(".bat") && string.IsNullOrEmpty(info.AssetBatUrl))
+                                info.AssetBatUrl = dlUrl;
+                            else if (aName.EndsWith(".zip") && string.IsNullOrEmpty(info.AssetZipUrl))
+                                info.AssetZipUrl = dlUrl;
+                        }
+                    }
+                    httpStatus = 200;
+                    return info;
+                }
+
+                // Fallback to Git tags if repo only uses tags
+                string tagJson = HttpGetString("https://api.github.com/repos/" + repo + "/tags?per_page=3");
+                var tags = MiniJson.Parse(tagJson) as List<object>;
+                if (tags != null && tags.Count > 0)
+                {
+                    var t = tags[0] as Dictionary<string, object>;
+                    if (t != null)
+                    {
+                        string tag = MiniJson.Str(t, "name");
+                        httpStatus = 200;
+                        return new GitHubReleaseInfo
+                        {
+                            TagName = tag,
+                            Version = tag.Trim().TrimStart('v', 'V'),
+                            Name = "Version " + tag,
+                            Notes = "New version available via GitHub Tag.",
+                            HtmlUrl = "https://github.com/" + repo + "/releases/tag/" + Uri.EscapeDataString(tag),
+                            ZipballUrl = MiniJson.Str(t, "zipball_url")
+                        };
+                    }
+                }
+                httpStatus = 200;
+                return null;
+            }
+            catch (WebException wex)
+            {
+                var resp = wex.Response as HttpWebResponse;
+                httpStatus = resp != null ? (int)resp.StatusCode : -1;
+                return null;
+            }
+            catch
+            {
+                httpStatus = -1;
+                return null;
+            }
+        }
+
+        private static string ExtractCSharpMarker(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            string m1 = "//__FROSTSCREEN_" + "CS_START__";
+            int i1 = text.IndexOf(m1, StringComparison.Ordinal);
+            if (i1 >= 0) return text.Substring(i1 + m1.Length);
+            string m2 = "//__FROSTSCREEN_" + "APP_START__";
+            int i2 = text.IndexOf(m2, StringComparison.Ordinal);
+            if (i2 >= 0) return text.Substring(i2 + m2.Length);
+            return null;
+        }
+
+        private static string FormatEnabledShapes(int[] shapes, int fallback)
+        {
+            if (shapes == null || shapes.Length == 0) return fallback.ToString(CultureInfo.InvariantCulture);
+            var sb = new StringBuilder();
+            for (int i = 0; i < shapes.Length; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append(shapes[i].ToString(CultureInfo.InvariantCulture));
+            }
+            return sb.ToString();
+        }
+
+        public static string BuildSourceFromGeneratorTs(string tsText, SnowCanvasElement snow, string newVersion, string repo)
+        {
+            if (string.IsNullOrEmpty(tsText)) return null;
+            int fnIdx = tsText.IndexOf("function buildCSharp" + "Source(", StringComparison.Ordinal);
+            if (fnIdx < 0) return null;
+            string startSeq = "return " + (char)96 + "using System;";
+            int tplStart = tsText.IndexOf(startSeq, fnIdx, StringComparison.Ordinal);
+            if (tplStart < 0) return null;
+            tplStart += 7; // point at 'using System;'
+
+            int endAnchor = tsText.IndexOf("export function generatePowerShell" + "Script", tplStart, StringComparison.Ordinal);
+            if (endAnchor < 0) endAnchor = tsText.Length;
+            string endSeq = "}" + (char)96 + ";";
+            int tplEnd = tsText.LastIndexOf(endSeq, endAnchor, StringComparison.Ordinal);
+            if (tplEnd < 0 || tplEnd <= tplStart) return null;
+            tplEnd += 1; // include closing '}'
+
+            string raw = tsText.Substring(tplStart, tplEnd - tplStart);
+            var sb = new StringBuilder(raw.Length);
+            char bt = (char)96;
+
+            int i = 0;
+            while (i < raw.Length)
+            {
+                if (i + 1 < raw.Length && raw[i] == '$' && raw[i + 1] == '{')
+                {
+                    int exprStart = i + 2;
+                    int depth = 1;
+                    bool inBt = false;
+                    int j = exprStart;
+                    while (j < raw.Length && depth > 0)
+                    {
+                        char ch = raw[j];
+                        if (ch == '\\\\' && j + 1 < raw.Length) { j += 2; continue; }
+                        if (ch == bt) { inBt = !inBt; j++; continue; }
+                        if (!inBt)
+                        {
+                            if (ch == '{') depth++;
+                            else if (ch == '}') depth--;
+                        }
+                        j++;
+                    }
+                    string expr = raw.Substring(exprStart, Math.Max(0, j - 1 - exprStart)).Trim();
+                    i = j;
+
+                    if (expr.Contains("includeMainEntryPoint"))
+                    {
+                        int qIdx = expr.IndexOf('?');
+                        int b1 = qIdx >= 0 ? expr.IndexOf(bt, qIdx) : -1;
+                        if (b1 >= 0)
+                        {
+                            int k = b1 + 1;
+                            while (k < expr.Length)
+                            {
+                                if (expr[k] == '\\\\' && k + 1 < expr.Length) { k += 2; continue; }
+                                if (expr[k] == bt) break;
+                                k++;
+                            }
+                            string branch = expr.Substring(b1 + 1, k - b1 - 1);
+                            sb.Append(UnescapeJsTemplate(branch));
+                        }
+                    }
+                    else
+                    {
+                        sb.Append(EvalScalarExpr(expr, snow, newVersion, repo));
+                    }
+                }
+                else if (raw[i] == '\\\\' && i + 1 < raw.Length)
+                {
+                    char nxt = raw[i + 1];
+                    if (nxt == 'n') sb.Append('\\n');
+                    else if (nxt == 'r') sb.Append('\\r');
+                    else if (nxt == 't') sb.Append('\\t');
+                    else sb.Append(nxt);
+                    i += 2;
+                }
+                else
+                {
+                    sb.Append(raw[i]);
+                    i++;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string UnescapeJsTemplate(string s)
+        {
+            var sb = new StringBuilder(s.Length);
+            int i = 0;
+            while (i < s.Length)
+            {
+                if (s[i] == '\\\\' && i + 1 < s.Length)
+                {
+                    char nxt = s[i + 1];
+                    if (nxt == 'n') sb.Append('\\n');
+                    else if (nxt == 'r') sb.Append('\\r');
+                    else if (nxt == 't') sb.Append('\\t');
+                    else sb.Append(nxt);
+                    i += 2;
+                }
+                else
+                {
+                    sb.Append(s[i]);
+                    i++;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string EvalScalarExpr(string expr, SnowCanvasElement snow, string newVersion, string repo)
+        {
+            if (expr.Contains("flakeCount")) return snow.FlakeCount.ToString(CultureInfo.InvariantCulture);
+            if (expr.Contains("speedVal")) return snow.FallSpeed.ToString("0.00", CultureInfo.InvariantCulture);
+            if (expr.Contains("windVal")) return snow.WindSpeed.ToString("0.00", CultureInfo.InvariantCulture);
+            if (expr.Contains("turbVal")) return snow.Turbulence.ToString("0.00", CultureInfo.InvariantCulture);
+            if (expr.Contains("sizeVal")) return snow.BaseSize.ToString("0.0", CultureInfo.InvariantCulture);
+            if (expr.Contains("shapeInt")) return snow.FlakeShape.ToString(CultureInfo.InvariantCulture);
+            if (expr.Contains("mixedBool")) return snow.MixedShapes ? "true" : "false";
+            if (expr.Contains("enabledList")) return FormatEnabledShapes(snow.EnabledShapes, snow.FlakeShape);
+            if (expr.Contains("accumBool")) return snow.AccumulateOnWindows ? "true" : "false";
+            if (expr.Contains("wakeBool")) return snow.CursorWake ? "true" : "false";
+            if (expr.Contains("snowEnabled")) return snow.SnowEnabled ? "true" : "false";
+            if (expr.Contains("autumn")) return snow.IsAutumn ? "true" : "false";
+            if (expr.Contains("penguinDuo")) return snow.PenguinDuo ? "true" : "false";
+            if (expr.Contains("showSnowman")) return snow.ShowSnowman ? "true" : "false";
+            if (expr.Contains("penguinTimerMinutes * 60")) return (snow.PenguinTimerMinutes * 60).ToString(CultureInfo.InvariantCulture);
+            if (expr.Contains("penguinTimerMinutes")) return snow.PenguinTimerMinutes.ToString(CultureInfo.InvariantCulture);
+            if (expr.Contains("appVersion")) return string.IsNullOrEmpty(newVersion) ? SnowCanvasElement.CompiledVersion : newVersion;
+            if (expr.Contains("repoEscaped")) return (repo ?? "").Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"");
+            if (expr.Contains("autoUpdBool")) return snow.AutoUpdateEnabled ? "true" : "false";
+            return "";
+        }
+
+        private static bool IsValidPeExe(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists || fi.Length < 10240) return false;
+                using (var fs = File.OpenRead(path))
+                {
+                    int b0 = fs.ReadByte();
+                    int b1 = fs.ReadByte();
+                    return b0 == 'M' && b1 == 'Z';
+                }
+            }
+            catch { return false; }
+        }
+
+        private static bool CompileCSharpToExe(string csPath, string outExe, out string errorMsg)
+        {
+            errorMsg = "";
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            string fx64 = Path.Combine(Path.Combine(Path.Combine(winDir, "Microsoft.NET"), "Framework64"), "v4.0.30319");
+            string fx32 = Path.Combine(Path.Combine(Path.Combine(winDir, "Microsoft.NET"), "Framework"), "v4.0.30319");
+            bool ok64 = File.Exists(Path.Combine(fx64, "csc.exe")) && File.Exists(Path.Combine(Path.Combine(fx64, "WPF"), "PresentationFramework.dll"));
+            bool ok32 = File.Exists(Path.Combine(fx32, "csc.exe")) && File.Exists(Path.Combine(Path.Combine(fx32, "WPF"), "PresentationFramework.dll"));
+            string fxDir = ok64 ? fx64 : (ok32 ? fx32 : null);
+            if (fxDir == null)
+            {
+                errorMsg = ".NET Framework 4.x compiler not found.";
+                return false;
+            }
+
+            string cscPath = Path.Combine(fxDir, "csc.exe");
+            string wpfDir = Path.Combine(fxDir, "WPF");
+            string args = "/nologo /noconfig /target:winexe /codepage:65001 /utf8output /optimize+ /out:\\"" + outExe + "\\" " +
+                "/reference:\\"" + Path.Combine(fxDir, "System.dll") + "\\" " +
+                "/reference:\\"" + Path.Combine(fxDir, "System.Core.dll") + "\\" " +
+                "/reference:\\"" + Path.Combine(wpfDir, "PresentationFramework.dll") + "\\" " +
+                "/reference:\\"" + Path.Combine(wpfDir, "PresentationCore.dll") + "\\" " +
+                "/reference:\\"" + Path.Combine(wpfDir, "WindowsBase.dll") + "\\" " +
+                "/reference:\\"" + Path.Combine(fxDir, "System.Xaml.dll") + "\\" " +
+                "/reference:\\"" + Path.Combine(fxDir, "System.Windows.Forms.dll") + "\\" " +
+                "/reference:\\"" + Path.Combine(fxDir, "System.Drawing.dll") + "\\" " +
+                "\\"" + csPath + "\\"";
+
+            var outBuf = new StringBuilder();
+            var errBuf = new StringBuilder();
+            var lockObj = new object();
+            var psi = new ProcessStartInfo(cscPath, args)
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            using (var proc = new Process())
+            {
+                proc.StartInfo = psi;
+                proc.OutputDataReceived += (s, ev) => { if (ev.Data != null) lock (lockObj) { outBuf.AppendLine(ev.Data); } };
+                proc.ErrorDataReceived += (s, ev) => { if (ev.Data != null) lock (lockObj) { errBuf.AppendLine(ev.Data); } };
+                proc.Start();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                proc.WaitForExit(30000);
+                if (proc.ExitCode != 0 || !IsValidPeExe(outExe))
+                {
+                    errorMsg = (outBuf.ToString() + "\\n" + errBuf.ToString()).Trim();
+                    if (string.IsNullOrEmpty(errorMsg)) errorMsg = "csc exited with code " + proc.ExitCode;
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        public static string DownloadAndStageUpdate(GitHubReleaseInfo info, SnowCanvasElement snow, string repo, out string errorMsg)
+        {
+            errorMsg = "";
+            if (info == null) { errorMsg = "No release info."; return null; }
+
+            string currentExe = Process.GetCurrentProcess().MainModule.FileName;
+            string baseDir = Path.GetDirectoryName(currentExe);
+            if (string.IsNullOrEmpty(baseDir)) baseDir = Path.GetTempPath();
+            string stageDir = Path.Combine(baseDir, "_upd_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            Directory.CreateDirectory(stageDir);
+            string stagedExe = Path.Combine(stageDir, "FrostScreenUpdate.exe");
+
+            try
+            {
+                // 1. Direct .exe release asset
+                if (!string.IsNullOrEmpty(info.AssetExeUrl))
+                {
+                    HttpDownloadFile(info.AssetExeUrl, stagedExe);
+                    if (IsValidPeExe(stagedExe)) return stagedExe;
+                    try { if (File.Exists(stagedExe)) File.Delete(stagedExe); } catch { }
+                }
+
+                // 2. Direct .bat release asset
+                if (!string.IsNullOrEmpty(info.AssetBatUrl))
+                {
+                    string batPath = Path.Combine(stageDir, "update.bat");
+                    HttpDownloadFile(info.AssetBatUrl, batPath);
+                    string csSource = ExtractCSharpMarker(File.ReadAllText(batPath, Encoding.UTF8));
+                    if (!string.IsNullOrEmpty(csSource))
+                    {
+                        string csPath = Path.Combine(stageDir, "FrostScreenUpdate.cs");
+                        File.WriteAllText(csPath, csSource, new UTF8Encoding(true));
+                        if (CompileCSharpToExe(csPath, stagedExe, out errorMsg)) return stagedExe;
+                    }
+                }
+
+                // 3. Release .zip asset or GitHub source zipball
+                string zipUrl = !string.IsNullOrEmpty(info.AssetZipUrl) ? info.AssetZipUrl : info.ZipballUrl;
+                if (string.IsNullOrEmpty(zipUrl))
+                {
+                    errorMsg = "Release has no downloadable update archive.";
+                    return null;
+                }
+
+                string zipPath = Path.Combine(stageDir, "release.zip");
+                HttpDownloadFile(zipUrl, zipPath);
+                var entries = SimpleZipReader.ReadDirectory(zipPath);
+
+                // 3a. Look for .exe in zip
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    string lower = entries[i].Name.ToLowerInvariant();
+                    if (lower.EndsWith(".exe") && lower.Contains("frostscreen") && !lower.Contains("setup") && !lower.Contains("uninst"))
+                    {
+                        byte[] exeBytes = SimpleZipReader.ExtractEntryBytes(zipPath, entries[i]);
+                        if (exeBytes != null)
+                        {
+                            File.WriteAllBytes(stagedExe, exeBytes);
+                            if (IsValidPeExe(stagedExe)) return stagedExe;
+                        }
+                    }
+                }
+
+                // 3b. Look for .bat with embedded C# in zip
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    string lower = entries[i].Name.ToLowerInvariant();
+                    if (lower.EndsWith(".bat") && lower.Contains("frostscreen"))
+                    {
+                        byte[] b = SimpleZipReader.ExtractEntryBytes(zipPath, entries[i]);
+                        if (b != null)
+                        {
+                            string csSource = ExtractCSharpMarker(Encoding.UTF8.GetString(b));
+                            if (!string.IsNullOrEmpty(csSource))
+                            {
+                                string csPath = Path.Combine(stageDir, "FrostScreenUpdate.cs");
+                                File.WriteAllText(csPath, csSource, new UTF8Encoding(true));
+                                if (CompileCSharpToExe(csPath, stagedExe, out errorMsg)) return stagedExe;
+                            }
+                        }
+                    }
+                }
+
+                // 3c. Look for .cs containing namespace FrostScreenApp in zip
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    string lower = entries[i].Name.ToLowerInvariant();
+                    if (lower.EndsWith(".cs"))
+                    {
+                        byte[] b = SimpleZipReader.ExtractEntryBytes(zipPath, entries[i]);
+                        if (b != null)
+                        {
+                            string text = Encoding.UTF8.GetString(b);
+                            if (text.Contains("namespace FrostScreenApp"))
+                            {
+                                string csPath = Path.Combine(stageDir, "FrostScreenUpdate.cs");
+                                File.WriteAllText(csPath, text, new UTF8Encoding(true));
+                                if (CompileCSharpToExe(csPath, stagedExe, out errorMsg)) return stagedExe;
+                            }
+                        }
+                    }
+                }
+
+                // 3d. Reconstruct from src/utils/windowsGenerator.ts inside GitHub repo zipball
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    string lower = entries[i].Name.ToLowerInvariant().Replace('\\\\', '/');
+                    if (lower.EndsWith("windowsgenerator.ts"))
+                    {
+                        byte[] b = SimpleZipReader.ExtractEntryBytes(zipPath, entries[i]);
+                        if (b != null)
+                        {
+                            string tsText = Encoding.UTF8.GetString(b);
+                            string csSource = BuildSourceFromGeneratorTs(tsText, snow, info.Version, repo);
+                            if (!string.IsNullOrEmpty(csSource))
+                            {
+                                string csPath = Path.Combine(stageDir, "FrostScreenUpdate.cs");
+                                File.WriteAllText(csPath, csSource, new UTF8Encoding(true));
+                                if (CompileCSharpToExe(csPath, stagedExe, out errorMsg)) return stagedExe;
+                            }
+                        }
+                    }
+                }
+
+                if (string.IsNullOrEmpty(errorMsg)) errorMsg = "No FrostScreen Windows update found in release.";
+                return null;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                return null;
+            }
+        }
+
+        public static void ApplyStagedExeAndRestart(string stagedExe, string newVersion, Action releaseMutexAndExit)
+        {
+            SaveInstalledVersion(newVersion);
+            string currentExe = Process.GetCurrentProcess().MainModule.FileName;
+            string stageDir = Path.GetDirectoryName(stagedExe);
+            int pid = Process.GetCurrentProcess().Id;
+            string applyBat = Path.Combine(Path.GetTempPath(), "frostscreen_apply_" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".cmd");
+
+            var lines = new List<string>();
+            lines.Add("@echo off");
+            lines.Add("chcp 65001 >nul");
+            lines.Add("setlocal");
+            lines.Add("for /L %%i in (1,1,20) do (");
+            lines.Add("  tasklist /FI \\"PID eq " + pid + "\\" 2>nul | find \\"" + pid + "\\" >nul");
+            lines.Add("  if errorlevel 1 goto :do_swap");
+            lines.Add("  ping -n 2 127.0.0.1 >nul 2>&1");
+            lines.Add(")");
+            lines.Add(":do_swap");
+            lines.Add("for /L %%i in (1,1,10) do (");
+            lines.Add("  copy /Y \\"" + stagedExe + "\\" \\"" + currentExe + "\\" >nul 2>&1 && goto :launch");
+            lines.Add("  ping -n 2 127.0.0.1 >nul 2>&1");
+            lines.Add(")");
+            lines.Add("start \\"\\" \\"" + stagedExe + "\\" --updated");
+            lines.Add("del \\"%~f0\\" >nul 2>&1");
+            lines.Add("exit /b");
+            lines.Add(":launch");
+            lines.Add("rmdir /S /Q \\"" + stageDir + "\\" >nul 2>&1");
+            lines.Add("start \\"\\" \\"" + currentExe + "\\" --updated");
+            lines.Add("del \\"%~f0\\" >nul 2>&1");
+            lines.Add("exit /b");
+            File.WriteAllLines(applyBat, lines.ToArray(), new UTF8Encoding(false));
+
+            if (releaseMutexAndExit != null) releaseMutexAndExit();
+
+            Process.Start(new ProcessStartInfo("cmd.exe", "/c \\"" + applyBat + "\\"")
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false
+            });
+        }
+    }
+
     public class SettingsWindow : Window
     {
         public bool AllowRealClose = false;
         public Action OnThemeToggled;
+        public Action OnCheckUpdatesRequested;
+        public Action OnApplyUpdateRequested;
         private readonly SnowCanvasElement _snow;
         private readonly Action _onExitRequested;
         private const string RunKeyPath = @"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -1553,6 +2484,10 @@ namespace FrostScreenApp
         private CheckBox _winAccumCheck;
         private CheckBox _accumCheck;
         private Button _hideBtn;
+        private TextBlock _updateStatusText;
+        private TextBox _repoBox;
+        private CheckBox _autoUpdateCheck;
+        private Button _btnUpdateNow;
         private bool _updatingShapeCombo = false;
 
         public SettingsWindow(SnowCanvasElement snow, Action onExitRequested)
@@ -1924,6 +2859,72 @@ namespace FrostScreenApp
             }
             root.Children.Add(MakeSectionCard(physicsPanel));
 
+            // GitHub Auto-Updates Card
+            var updatePanel = new StackPanel();
+            updatePanel.Children.Add(MakeLabel("GitHub Auto-Updates", true));
+            _updateStatusText = new TextBlock
+            {
+                Text = "Version v" + GitHubUpdater.GetEffectiveVersion(SnowCanvasElement.CompiledVersion) + " · Checking GitHub...",
+                FontSize = 11.5,
+                Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184)),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            updatePanel.Children.Add(_updateStatusText);
+
+            var repoRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            var saveRepoBtn = MakeButton("Save & Check", false);
+            saveRepoBtn.Margin = new Thickness(6, 0, 0, 0);
+            saveRepoBtn.Padding = new Thickness(10, 5, 10, 5);
+            DockPanel.SetDock(saveRepoBtn, Dock.Right);
+            _repoBox = new TextBox
+            {
+                Text = _snow.GitHubRepo,
+                Background = new SolidColorBrush(Color.FromRgb(11, 13, 18)),
+                Foreground = Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(46, 53, 68)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 5, 8, 5),
+                FontSize = 12,
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            saveRepoBtn.Click += (s, e) =>
+            {
+                string nextRepo = (_repoBox.Text ?? "").Trim();
+                if (!string.IsNullOrEmpty(nextRepo) && nextRepo.Contains("/"))
+                {
+                    _snow.GitHubRepo = nextRepo;
+                    GitHubUpdater.SaveRepoOverride(nextRepo);
+                    if (OnCheckUpdatesRequested != null) OnCheckUpdatesRequested();
+                }
+            };
+            repoRow.Children.Add(saveRepoBtn);
+            repoRow.Children.Add(_repoBox);
+            updatePanel.Children.Add(repoRow);
+
+            _autoUpdateCheck = new CheckBox
+            {
+                Content = "Automatically install newer GitHub releases",
+                IsChecked = _snow.AutoUpdateEnabled,
+                Foreground = Brushes.White,
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            _autoUpdateCheck.Checked += (s, e) => { _snow.AutoUpdateEnabled = true; GitHubUpdater.SaveAutoUpdate(true); };
+            _autoUpdateCheck.Unchecked += (s, e) => { _snow.AutoUpdateEnabled = false; GitHubUpdater.SaveAutoUpdate(false); };
+            updatePanel.Children.Add(_autoUpdateCheck);
+
+            var updateBtnRow = new StackPanel { Orientation = Orientation.Horizontal };
+            var checkNowBtn = MakeButton("Check GitHub Now", false);
+            checkNowBtn.Click += (s, e) => { if (OnCheckUpdatesRequested != null) OnCheckUpdatesRequested(); };
+            _btnUpdateNow = MakeButton("Update Now", true);
+            _btnUpdateNow.IsEnabled = false;
+            _btnUpdateNow.Opacity = 0.55;
+            _btnUpdateNow.Click += (s, e) => { if (OnApplyUpdateRequested != null) OnApplyUpdateRequested(); };
+            updateBtnRow.Children.Add(checkNowBtn);
+            updateBtnRow.Children.Add(_btnUpdateNow);
+            updatePanel.Children.Add(updateBtnRow);
+            root.Children.Add(MakeSectionCard(updatePanel));
+
             // Footer actions
             var footerRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 4) };
             _hideBtn = MakeButton("Hide to Tray (Keep Snowing)", true);
@@ -1933,6 +2934,20 @@ namespace FrostScreenApp
             footerRow.Children.Add(_hideBtn);
             footerRow.Children.Add(exitBtn);
             root.Children.Add(footerRow);
+        }
+
+        public void SetUpdateStatus(string text, bool updateReady)
+        {
+            if (_updateStatusText != null)
+            {
+                _updateStatusText.Text = text;
+                _updateStatusText.Foreground = new SolidColorBrush(updateReady ? Color.FromRgb(125, 211, 252) : Color.FromRgb(148, 163, 184));
+            }
+            if (_btnUpdateNow != null)
+            {
+                _btnUpdateNow.IsEnabled = updateReady;
+                _btnUpdateNow.Opacity = updateReady ? 1.0 : 0.55;
+            }
         }
 
         private void AddSlider(StackPanel parent, string label, double min, double max, double initial, double step, Action<double> onChanged, Func<double, string> formatter)
@@ -2005,10 +3020,15 @@ namespace FrostScreenApp
 
         public static void Run()
         {
-            Run(false);
+            Run(false, false);
         }
 
         public static void Run(bool trayOnly)
+        {
+            Run(trayOnly, false);
+        }
+
+        public static void Run(bool trayOnly, bool justUpdated)
         {
             ${
               includeMainEntryPoint
@@ -2038,6 +3058,9 @@ namespace FrostScreenApp
             double taskbarTop = SystemParameters.WorkArea.Bottom - vTop;
 
             var snow = new SnowCanvasElement(vWidth, vHeight, taskbarTop);
+            snow.GitHubRepo = GitHubUpdater.LoadRepo(snow.GitHubRepo);
+            snow.AutoUpdateEnabled = GitHubUpdater.LoadAutoUpdate(snow.AutoUpdateEnabled);
+            string effectiveVersion = GitHubUpdater.GetEffectiveVersion(SnowCanvasElement.CompiledVersion);
 
             var win = new Window
             {
@@ -2109,9 +3132,17 @@ namespace FrostScreenApp
                 }
             };
 
+            bool isShuttingDown = false;
+            DispatcherTimer hourlyUpdateTimer = null;
+            DispatcherTimer bootCheckTimer = null;
+
             Action shutdownAll = () =>
             {
+                if (isShuttingDown) return;
+                isShuttingDown = true;
                 timer.Stop();
+                if (hourlyUpdateTimer != null) hourlyUpdateTimer.Stop();
+                if (bootCheckTimer != null) bootCheckTimer.Stop();
                 if (settings != null)
                 {
                     settings.AllowRealClose = true;
@@ -2186,6 +3217,7 @@ namespace FrostScreenApp
             var winSnowItem = new Forms.ToolStripMenuItem("");
             winSnowItem.Checked = snow.AccumulateOnWindows;
             var clearItem = new Forms.ToolStripMenuItem("");
+            var updateTrayItem = new Forms.ToolStripMenuItem("Check for GitHub Updates (v" + effectiveVersion + ")");
             var exitItem = new Forms.ToolStripMenuItem("Exit FrostScreen");
 
             Action syncTrayLabels = () =>
@@ -2202,6 +3234,121 @@ namespace FrostScreenApp
             };
             syncTrayLabels();
             settings.OnThemeToggled = syncTrayLabels;
+
+            GitHubReleaseInfo pendingRelease = null;
+            bool isUpdatingNow = false;
+
+            Action<bool> startUpdateCheck = null;
+            Action applyPendingUpdate = () =>
+            {
+                if (isUpdatingNow || pendingRelease == null) return;
+                isUpdatingNow = true;
+                GitHubReleaseInfo rel = pendingRelease;
+                string activeRepo = snow.GitHubRepo;
+                settings.SetUpdateStatus("Downloading & compiling v" + rel.Version + " from GitHub...", false);
+                updateTrayItem.Text = "Updating to v" + rel.Version + "...";
+
+                var th = new Thread(delegate()
+                {
+                    string err;
+                    string staged = GitHubUpdater.DownloadAndStageUpdate(rel, snow, activeRepo, out err);
+                    win.Dispatcher.BeginInvoke(new Action(delegate()
+                    {
+                        if (!string.IsNullOrEmpty(staged))
+                        {
+                            try
+                            {
+                                tray.ShowBalloonTip(2500, "FrostScreen", "Restarting to apply update v" + rel.Version + "...", Forms.ToolTipIcon.Info);
+                            }
+                            catch { }
+                            GitHubUpdater.ApplyStagedExeAndRestart(staged, rel.Version, shutdownAll);
+                        }
+                        else
+                        {
+                            isUpdatingNow = false;
+                            settings.SetUpdateStatus("Update v" + rel.Version + " failed: " + (err ?? "Unknown error"), true);
+                            updateTrayItem.Text = "Update to v" + rel.Version + " (Retry)";
+                        }
+                    }));
+                });
+                th.IsBackground = true;
+                th.Start();
+            };
+
+            startUpdateCheck = (bool manual) =>
+            {
+                if (isUpdatingNow) return;
+                string activeRepo = snow.GitHubRepo;
+                settings.SetUpdateStatus("Checking github.com/" + activeRepo + "...", false);
+
+                var th = new Thread(delegate()
+                {
+                    int httpCode;
+                    GitHubReleaseInfo rel = GitHubUpdater.CheckLatestRelease(activeRepo, out httpCode);
+                    win.Dispatcher.BeginInvoke(new Action(delegate()
+                    {
+                        string curVer = GitHubUpdater.GetEffectiveVersion(SnowCanvasElement.CompiledVersion);
+                        if (rel == null)
+                        {
+                            string msg = httpCode == 404
+                                ? "Version v" + curVer + " · GitHub repo " + activeRepo + " has no releases yet."
+                                : (httpCode == 200
+                                    ? "Up to date (v" + curVer + ") · No releases on " + activeRepo + " yet."
+                                    : "Version v" + curVer + " · Could not reach GitHub.");
+                            settings.SetUpdateStatus(msg, false);
+                            updateTrayItem.Text = "Check for GitHub Updates (v" + curVer + ")";
+                            return;
+                        }
+
+                        if (GitHubUpdater.CompareSemver(rel.Version, curVer) > 0)
+                        {
+                            pendingRelease = rel;
+                            settings.SetUpdateStatus("New version " + rel.TagName + " available (current v" + curVer + ")!", true);
+                            updateTrayItem.Text = "Update to " + rel.TagName + " now";
+                            if (snow.AutoUpdateEnabled)
+                            {
+                                applyPendingUpdate();
+                            }
+                            else if (!manual)
+                            {
+                                try
+                                {
+                                    tray.ShowBalloonTip(4000, "FrostScreen Update Available", "Version " + rel.TagName + " is ready on GitHub. Click to open Settings.", Forms.ToolTipIcon.Info);
+                                }
+                                catch { }
+                            }
+                        }
+                        else
+                        {
+                            pendingRelease = null;
+                            settings.SetUpdateStatus("Up to date (v" + curVer + ") · GitHub: " + activeRepo, false);
+                            updateTrayItem.Text = "Up to date (v" + curVer + ") · Check again";
+                        }
+                    }));
+                });
+                th.IsBackground = true;
+                th.Start();
+            };
+
+            settings.OnCheckUpdatesRequested = () => startUpdateCheck(true);
+            settings.OnApplyUpdateRequested = () => applyPendingUpdate();
+            updateTrayItem.Click += (s, e) =>
+            {
+                if (pendingRelease != null) applyPendingUpdate();
+                else startUpdateCheck(true);
+            };
+
+            hourlyUpdateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(60) };
+            hourlyUpdateTimer.Tick += (s, e) => startUpdateCheck(false);
+            hourlyUpdateTimer.Start();
+
+            bootCheckTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.5) };
+            bootCheckTimer.Tick += (s, e) =>
+            {
+                bootCheckTimer.Stop();
+                startUpdateCheck(false);
+            };
+            bootCheckTimer.Start();
 
             autumnItem.Click += (s, e) =>
             {
@@ -2255,6 +3402,7 @@ namespace FrostScreenApp
             exitItem.Click += (s, e) => shutdownAll();
 
             menu.Items.Add(settingsItem);
+            menu.Items.Add(updateTrayItem);
             menu.Items.Add(new Forms.ToolStripSeparator());
             menu.Items.Add(autumnItem);
             menu.Items.Add(toggleItem);
@@ -2270,10 +3418,19 @@ namespace FrostScreenApp
             menu.Items.Add(exitItem);
             tray.ContextMenuStrip = menu;
 
-            win.Closed += (s, e) => shutdownAll();
+            win.Closed += (s, e) =>
+            {
+                hourlyUpdateTimer.Stop();
+                bootCheckTimer.Stop();
+                shutdownAll();
+            };
 
             timer.Start();
-            if (trayOnly)
+            if (justUpdated)
+            {
+                tray.ShowBalloonTip(4000, "FrostScreen Updated", "Successfully updated to v" + effectiveVersion + " from GitHub!", Forms.ToolTipIcon.Info);
+            }
+            else if (trayOnly)
             {
                 tray.ShowBalloonTip(3500, snow.IsAutumn ? "FrostScreen is dropping leaves" : "FrostScreen is snowing", "Click the FrostScreen icon in your System Tray anytime for Settings.", Forms.ToolTipIcon.Info);
             }
@@ -2290,6 +3447,7 @@ namespace FrostScreenApp
         public static void Main(string[] args)
         {
             bool trayOnly = false;
+            bool justUpdated = false;
             if (args != null)
             {
                 for (int i = 0; i < args.Length; i++)
@@ -2298,9 +3456,13 @@ namespace FrostScreenApp
                     {
                         trayOnly = true;
                     }
+                    else if (string.Equals(args[i], "--updated", StringComparison.OrdinalIgnoreCase))
+                    {
+                        justUpdated = true;
+                    }
                 }
             }
-            Run(trayOnly);
+            Run(trayOnly, justUpdated);
         }`
             : ''
         }
